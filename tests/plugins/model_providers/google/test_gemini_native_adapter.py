@@ -1097,3 +1097,32 @@ def test_stream_finish_in_a_later_event_than_the_call_still_maps_the_reason(raw,
     last = translate_stream_event({"candidates": [{"content": {"parts": []}, "finishReason": raw}]},
                                   model="gemini-2.5-flash", tool_call_indices=slots)
     assert last[-1].choices[0].finish_reason == mapped
+
+
+def test_orphaned_leading_tool_turns_dropped_before_compaction_summary():
+    from plugins.model_providers.google.native_adapter import build_gemini_request
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "terminal",
+            "content": "ok",
+        },
+        {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.",
+        },
+        {
+            "role": "user",
+            "content": "Hello after compaction",
+        },
+    ]
+    req = build_gemini_request(messages=messages, model="gemini-4-argon", tools=[], tool_choice=None)
+    assert req["contents"][0]["role"] == "user"
+    assert "[CONTEXT COMPACTION" in req["contents"][0]["parts"][0]["text"]

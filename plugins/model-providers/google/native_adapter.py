@@ -303,6 +303,20 @@ def _has_function_response(content: dict[str, Any]) -> bool:
     return any(isinstance(part, dict) and "functionResponse" in part for part in content.get("parts", []))
 
 
+def _has_function_call(content: dict[str, Any]) -> bool:
+    return any(isinstance(part, dict) and "functionCall" in part for part in content.get("parts", []))
+
+
+def _is_compaction_summary_user_turn(content: dict[str, Any]) -> bool:
+    if content.get("role") != "user":
+        return False
+    for part in content.get("parts", []):
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            if part["text"].lstrip().startswith("[CONTEXT COMPACTION"):
+                return True
+    return False
+
+
 def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Alternation contract for generateContent: 1) adjacent same-role contents merge (else HTTP 400
     "multiturn requests [must] alternate"); 2) EXCEPT never fuse a human user text turn into a preceding
@@ -310,6 +324,14 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     reads the text as a continuation of the tool result and returns an empty candidate (parallel
     functionResponse + functionResponse still merge); 3) the split pair stays API-valid via an interposed
     placeholder model turn."""
+    # If a compaction summary user turn exists after leading orphaned assistant/tool turns
+    # (e.g. mid-turn compaction or out-of-order DB flush), drop any leading turns prior to the
+    # compaction summary that begin with a model turn or functionResponse turn.
+    for idx, item in enumerate(contents):
+        if _is_compaction_summary_user_turn(item) and idx > 0:
+            if contents[0].get("role") == "model" or _has_function_response(contents[0]):
+                contents = contents[idx:]
+            break
     merged: list[dict[str, Any]] = []
     # Compatibility contract for native Gemini generateContent: 1) Same-role adjacent contents still merge
     # in general (strict user/model alternation for ordinary text turns and parallel tool-result grouping;
@@ -352,9 +374,10 @@ def _build_gemini_contents(
             part = _translate_tool_result_to_gemini(msg, tool_name_by_call_id, include_tool_call_ids, is_gemini3=is_gemini3)
             contents.append({"role": "user", "parts": [part]})
             continue
-        parts = _extract_multimodal_parts(msg.get("content"))
         tool_calls = msg.get("tool_calls") or []
-        for tool_call in (tc for tc in tool_calls if isinstance(tc, dict)) if isinstance(tool_calls, list) else ():
+        valid_tool_calls = [tc for tc in tool_calls if isinstance(tc, dict)] if isinstance(tool_calls, list) else []
+        parts = [] if (role == "assistant" and valid_tool_calls and is_gemini3) else _extract_multimodal_parts(msg.get("content"))
+        for tool_call in valid_tool_calls:
             tool_name = str((tool_call.get("function") or {}).get("name") or "")
             if (call_id := _tool_call_id(tool_call)) and tool_name:
                 tool_name_by_call_id[call_id] = tool_name
